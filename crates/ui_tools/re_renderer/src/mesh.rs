@@ -74,8 +74,8 @@ pub struct CpuMesh {
 impl CpuMesh {
     /// Replaces the normals with flat per-triangle face normals.
     ///
-    /// If there are exactly three vertices per triangle, vertices are assumed to be unshared and
-    /// the normals are written in place.
+    /// If there are exactly three vertices per triangle and every vertex is referenced at most
+    /// once across valid triangles, the normals are written in place.
     /// Otherwise vertices are un-shared so each triangle gets its own three, which keeps
     /// [`Material::index_range`] valid.
     ///
@@ -109,7 +109,7 @@ impl CpuMesh {
         };
         let face_normal = |[a, b, c]: [glam::Vec3; 3]| (b - a).cross(c - a).normalize_or_zero();
 
-        if self.triangle_indices.len() * 3 == num_vertices {
+        if self.has_unshared_vertices() {
             self.vertex_normals.resize(num_vertices, glam::Vec3::ZERO);
             for triangle in &mut self.triangle_indices {
                 let corners = triangle.to_array().map(|i| i as usize);
@@ -159,6 +159,46 @@ impl CpuMesh {
         self.vertex_colors = colors;
         self.vertex_normals = normals;
         self.vertex_texcoords = texcoords;
+    }
+
+    /// Returns `true` if there are exactly three vertices per triangle and no vertex is referenced
+    /// more than once across valid triangles.
+    fn has_unshared_vertices(&self) -> bool {
+        let num_vertices = self.vertex_positions.len();
+        if self.triangle_indices.len().checked_mul(3) != Some(num_vertices) {
+            return false;
+        }
+
+        // Fast path for sequential indices `0, 1, 2, 3, …` without allocating a bitset.
+        if self
+            .triangle_indices
+            .iter()
+            .enumerate()
+            .all(|(tri_idx, tri)| {
+                let base = tri_idx * 3;
+                tri.x as usize == base && tri.y as usize == base + 1 && tri.z as usize == base + 2
+            })
+        {
+            return true;
+        }
+
+        let mut seen = vec![0u64; num_vertices.div_ceil(64)];
+        for triangle in &self.triangle_indices {
+            let corners = triangle.to_array().map(|i| i as usize);
+            if corners.iter().any(|&i| num_vertices <= i) {
+                continue;
+            }
+            for i in corners {
+                let word = &mut seen[i / 64];
+                let bit = 1u64 << (i % 64);
+                if (*word & bit) != 0 {
+                    return false;
+                }
+                *word |= bit;
+            }
+        }
+
+        true
     }
 
     #[track_caller]
@@ -605,6 +645,232 @@ mod tests {
                 glam::Vec3::X,
                 glam::Vec3::Y,
                 glam::Vec3::X,
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_flat_normals_unshares_shared_vertices_when_three_per_triangle() {
+        let unused = glam::Vec3::splat(10.0);
+
+        // Two triangles sharing vertices `0` and `1`, plus two unused vertices so `3 * T == V`.
+        let mut mesh = test_mesh(
+            vec![
+                glam::Vec3::ZERO,
+                glam::Vec3::X,
+                glam::Vec3::Y,
+                glam::Vec3::Z,
+                unused,
+                unused,
+            ],
+            vec![glam::uvec3(0, 1, 2), glam::uvec3(0, 3, 1)],
+        );
+
+        mesh.compute_flat_normals();
+        mesh.sanity_check().unwrap();
+
+        assert_eq!(
+            mesh.triangle_indices,
+            vec![glam::uvec3(0, 1, 2), glam::uvec3(3, 4, 5)]
+        );
+        assert_eq!(
+            mesh.vertex_normals,
+            [[glam::Vec3::Z; 3], [glam::Vec3::Y; 3]].concat()
+        );
+
+        // Sharing any single corner (`x`, `y`, or `z`) while the other two match sequential order,
+        // or sharing via a degenerate triangle, must also un-share instead of writing in place.
+        let tri0 = [glam::Vec3::ZERO, glam::Vec3::X, glam::Vec3::Y];
+        for (second_tri, extra, expected_second_normal) in [
+            (
+                glam::uvec3(0, 4, 5),
+                [unused, glam::Vec3::Z, glam::Vec3::X],
+                glam::Vec3::Y,
+            ),
+            (
+                glam::uvec3(3, 1, 5),
+                [glam::Vec3::ZERO, unused, glam::Vec3::Z],
+                glam::Vec3::NEG_Y,
+            ),
+            (
+                glam::uvec3(3, 4, 2),
+                [glam::Vec3::ZERO, glam::Vec3::Z, unused],
+                glam::Vec3::NEG_X,
+            ),
+            (
+                glam::UVec3::ZERO,
+                [unused, unused, unused],
+                glam::Vec3::ZERO,
+            ),
+        ] {
+            let mut single_shared = test_mesh(
+                [tri0, extra].concat(),
+                vec![glam::uvec3(0, 1, 2), second_tri],
+            );
+
+            single_shared.compute_flat_normals();
+            single_shared.sanity_check().unwrap();
+
+            assert_eq!(
+                single_shared.triangle_indices,
+                vec![glam::uvec3(0, 1, 2), glam::uvec3(3, 4, 5)],
+                "failed to un-share for second triangle {second_tri:?}"
+            );
+            assert_eq!(
+                single_shared.vertex_normals,
+                [[glam::Vec3::Z; 3], [expected_second_normal; 3]].concat(),
+                "wrong normals for second triangle {second_tri:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_flat_normals_in_place_for_non_sequential_unshared_vertices() {
+        // Reversed triangles spanning past 64 vertices (across two bitset words) with no shared
+        // vertices should still update normals in place without reallocating buffers.
+        let num_tris = 22usize;
+        let mut positions = Vec::with_capacity(num_tris * 3);
+        let mut indices = Vec::with_capacity(num_tris);
+        for t in 0..num_tris {
+            if t % 2 == 0 {
+                positions.extend_from_slice(&[glam::Vec3::ZERO, glam::Vec3::X, glam::Vec3::Y]);
+            } else {
+                positions.extend_from_slice(&[glam::Vec3::ZERO, glam::Vec3::Z, glam::Vec3::X]);
+            }
+            let base = (t * 3) as u32;
+            indices.push(glam::uvec3(base, base + 1, base + 2));
+        }
+        indices.reverse();
+
+        let mut mesh = test_mesh(positions.clone(), indices.clone());
+        let positions_ptr = mesh.vertex_positions.as_ptr();
+        let indices_ptr = mesh.triangle_indices.as_ptr();
+
+        mesh.compute_flat_normals();
+        mesh.sanity_check().unwrap();
+
+        assert_eq!(mesh.vertex_positions.as_ptr(), positions_ptr);
+        assert_eq!(mesh.triangle_indices.as_ptr(), indices_ptr);
+        for t in 0..num_tris {
+            let expected = if t % 2 == 0 {
+                glam::Vec3::Z
+            } else {
+                glam::Vec3::Y
+            };
+            assert_eq!(&mesh.vertex_normals[t * 3..t * 3 + 3], &[expected; 3]);
+        }
+
+        // Sharing vertex 64 (in the second 64-bit bitset word) while vertex 0 is unshared must
+        // un-share instead of writing in place (`3 * T == V == 66`, vertex 61 unused).
+        positions[63] = glam::Vec3::ZERO;
+        positions[64] = glam::Vec3::X;
+        positions[65] = glam::Vec3::NEG_Z;
+        indices[1] = glam::uvec3(60, 64, 62); // original triangle 20 in reversed order
+
+        let mut shared_high = test_mesh(positions, indices);
+        shared_high.compute_flat_normals();
+        shared_high.sanity_check().unwrap();
+
+        assert_eq!(&shared_high.vertex_normals[0..3], &[glam::Vec3::Y; 3]);
+        assert_eq!(&shared_high.vertex_normals[3..6], &[glam::Vec3::Z; 3]);
+    }
+
+    #[test]
+    fn compute_flat_normals_with_out_of_bounds_and_three_vertices_per_triangle() {
+        let unused = glam::Vec3::splat(10.0);
+
+        // Out-of-bounds triangle alongside unshared valid triangles stays in place without panic.
+        let mut unshared = test_mesh(
+            vec![
+                glam::Vec3::ZERO,
+                glam::Vec3::X,
+                glam::Vec3::Y,
+                unused,
+                unused,
+                unused,
+            ],
+            vec![glam::uvec3(0, 1, 2), glam::uvec3(3, 4, 99)],
+        );
+        let positions_ptr = unshared.vertex_positions.as_ptr();
+
+        unshared.compute_flat_normals();
+        unshared.sanity_check().unwrap();
+
+        assert_eq!(unshared.vertex_positions.as_ptr(), positions_ptr);
+        assert_eq!(
+            unshared.triangle_indices,
+            vec![glam::uvec3(0, 1, 2), glam::UVec3::ZERO]
+        );
+        assert_eq!(&unshared.vertex_normals[0..3], &[glam::Vec3::Z; 3]);
+
+        // Out-of-bounds triangle alongside shared valid triangles (`3 * T == V == 9`) must still
+        // un-share the valid triangles.
+        let mut shared = test_mesh(
+            vec![
+                glam::Vec3::ZERO,
+                glam::Vec3::X,
+                glam::Vec3::Y,
+                glam::Vec3::Z,
+                unused,
+                unused,
+                unused,
+                unused,
+                unused,
+            ],
+            vec![
+                glam::uvec3(0, 1, 2),
+                glam::uvec3(0, 3, 1),
+                glam::uvec3(4, 5, 99),
+            ],
+        );
+
+        shared.compute_flat_normals();
+        shared.sanity_check().unwrap();
+
+        assert_eq!(
+            shared.triangle_indices,
+            vec![
+                glam::uvec3(0, 1, 2),
+                glam::uvec3(3, 4, 5),
+                glam::UVec3::ZERO,
+            ]
+        );
+        assert_eq!(
+            shared.vertex_normals,
+            [[glam::Vec3::Z; 3], [glam::Vec3::Y; 3]].concat()
+        );
+    }
+
+    #[test]
+    fn compute_flat_normals_except_unshares_when_three_per_triangle() {
+        let unused = glam::Vec3::splat(10.0);
+
+        // Vertex `0` is in `ranges_to_keep`, while vertex `1` is shared and not kept (`3 * T == V`).
+        let mut mesh = test_mesh(
+            vec![
+                glam::Vec3::ZERO,
+                glam::Vec3::X,
+                glam::Vec3::Y,
+                glam::Vec3::Z,
+                unused,
+                unused,
+            ],
+            vec![glam::uvec3(0, 1, 2), glam::uvec3(0, 3, 1)],
+        );
+        mesh.vertex_normals = vec![glam::Vec3::X; 6];
+
+        mesh.compute_flat_normals_except(std::slice::from_ref(&(0..1)));
+        mesh.sanity_check().unwrap();
+
+        assert_eq!(
+            mesh.vertex_normals,
+            vec![
+                glam::Vec3::X,
+                glam::Vec3::Z,
+                glam::Vec3::Z,
+                glam::Vec3::X,
+                glam::Vec3::Y,
+                glam::Vec3::Y,
             ]
         );
     }
